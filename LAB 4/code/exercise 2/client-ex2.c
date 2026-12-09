@@ -30,22 +30,25 @@
  */
 /*
  *      LAB4 - Exercise 2: MQTT CLIENT (Cookie sensor node)
- *      Created on : Dec 2, 2026
+ *      Created on : Dec 8, 2026
  *      Author : Jaime Pérez
  *
- *      Based on the Contiki-NG "mqtt-client" example (original license above).
- *      Same publisher as in Exercise 1 ("cookie/sensor"), but now the node is
- *      also subscribed to "cookie/config". The commands received there follow
- *      the frame format of Labs 2 and 3, and are validated by the same coordinator:
- *
- *        SM[N] -> Sensor Measurement (T + H). N > 0: publish every N s.
- *                 N omitted or 0: one single measurement (periodic one stopped).
- *        LR[N] -> Toggle red LED   (once, or every N s)
- *        LG[N] -> Toggle green LED (once, or every N s)
- *
- *      Confirmations and errors are published on "cookie/status".
+ *      Starting point: the mqtt-client example of the lab virtual machine.
+ *      Changes (marked with "LAB4"):
+ *        - The node is silent by default: it only publishes what is requested.
+ *        - Commands received on "cookie/configs", with the same frame format,
+ *          coordinator and processes as in Lab 3:
+ *            ST[N] -> Temperature. N > 0: every N s. N omitted or 0: once (periodic one stopped)
+ *            SH[N] -> Humidity.    N > 0: every N s. N omitted or 0: once (periodic one stopped)
+ *            LR[N] -> Toggle red LED   (once, or every N s)
+ *            LG[N] -> Toggle green LED (once, or every N s)
+ *        - Measurements are published on "cookie/sensor"; confirmations and
+ *          errors on "cookie/status".
+ *        - The processes publish directly (send_to_broker -> publish). The MQTT
+ *          library only allows one message in flight: if the connection is busy
+ *          the message is discarded (and printed locally).
+ *        - The periodic publication of the state machine is disabled.
  */
-
 /*---------------------------------------------------------------------------*/
 #include "contiki.h"
 #include "net/routing/routing.h"
@@ -56,16 +59,17 @@
 #include "sys/etimer.h"
 #include "sys/ctimer.h"
 #include "lib/sensors.h"
+//#include "dev/button-hal.h"
 #include "dev/leds.h"
 #include "os/sys/log.h"
 #include "mqtt-client.h"
 
-#include <stdio.h> /* For printf() */
-#include <stdlib.h> /* For strtol() */
 #include <string.h>
 #include <strings.h>
 
-/* Cookie sensors (same includes as in Lab 3) */
+/* LAB4: Cookie sensors (same includes as in Lab 3) */
+#include <stdio.h>
+#include <stdlib.h> /* For strtol() */
 #include "efr32mg12p432f1024gl125.h"
 #include "em_cmu.h"
 #include "em_emu.h"
@@ -76,11 +80,7 @@
 #include "icm20648.h"
 /*---------------------------------------------------------------------------*/
 #define LOG_MODULE "mqtt-client"
-#ifdef MQTT_CLIENT_CONF_LOG_LEVEL
-#define LOG_LEVEL MQTT_CLIENT_CONF_LOG_LEVEL
-#else
-#define LOG_LEVEL LOG_LEVEL_NONE
-#endif
+#define LOG_LEVEL LOG_LEVEL_DBG
 /*---------------------------------------------------------------------------*/
 /* Controls whether the example will work in IBM Watson IoT platform mode */
 #ifdef MQTT_CLIENT_CONF_WITH_IBM_WATSON
@@ -93,7 +93,7 @@
 #ifdef MQTT_CLIENT_CONF_BROKER_IP_ADDR
 #define MQTT_CLIENT_BROKER_IP_ADDR MQTT_CLIENT_CONF_BROKER_IP_ADDR
 #else
-#define MQTT_CLIENT_BROKER_IP_ADDR "fd00::1"
+#define MQTT_CLIENT_BROKER_IP_ADDR 	"fd00::1"	// ESTO NO VALE PA NA, se configura en project-conf.h
 #endif
 /*---------------------------------------------------------------------------*/
 /*
@@ -137,8 +137,13 @@ static const char *broker_ip = MQTT_CLIENT_BROKER_IP_ADDR;
 
 #endif /* MQTT_CLIENT_WITH_IBM_WATSON */
 /*---------------------------------------------------------------------------*/
-// In this exercise the LEDs are the actuators controlled through MQTT (LR / LG),
-// so the status LED of the original example is disabled (0 = no LED).
+// LAB4: the LEDs are now the actuators controlled through MQTT (LR / LG),
+// so the status LED of the example is disabled (0 = no LED).
+//#ifdef MQTT_CLIENT_CONF_STATUS_LED
+//#define MQTT_CLIENT_STATUS_LED MQTT_CLIENT_CONF_STATUS_LED
+//#else
+//#define MQTT_CLIENT_STATUS_LED LEDS_GREEN
+//#endif
 #define MQTT_CLIENT_STATUS_LED 0
 /*---------------------------------------------------------------------------*/
 #ifdef MQTT_CLIENT_CONF_WITH_EXTENSIONS
@@ -201,8 +206,7 @@ static uint8_t state;
 #define DEFAULT_EVENT_TYPE_ID       "status"
 #define DEFAULT_SUBSCRIBE_CMD_TYPE  "+"
 #define DEFAULT_BROKER_PORT         1883
-#define PUBLISH_PERIOD              5 // Seconds between measurements (as in Lab 3)
-#define DEFAULT_PUBLISH_INTERVAL    (PUBLISH_PERIOD * CLOCK_SECOND)
+#define DEFAULT_PUBLISH_INTERVAL    (10 * CLOCK_SECOND)		// ERAN 30
 #define DEFAULT_KEEP_ALIVE_TIMER    60
 #define DEFAULT_RSSI_MEAS_INTERVAL  (CLOCK_SECOND * 30)
 /*---------------------------------------------------------------------------*/
@@ -211,11 +215,13 @@ static uint8_t state;
 /* Payload length of ICMPv6 echo requests used to measure RSSI with def rt */
 #define ECHO_REQ_PAYLOAD_LEN   20
 /*---------------------------------------------------------------------------*/
-PROCESS_NAME(sensors_setup);
-PROCESS_NAME(coordinator);
-PROCESS_NAME(toggle_leds);
+PROCESS_NAME(sensors_setup);  // LAB4
+PROCESS_NAME(coordinator);    // LAB4
+PROCESS_NAME(read_sensors);   // LAB4
+PROCESS_NAME(toggle_leds);    // LAB4
 PROCESS_NAME(mqtt_client_process);
-AUTOSTART_PROCESSES(&sensors_setup, &coordinator, &toggle_leds, &mqtt_client_process);
+AUTOSTART_PROCESSES(&sensors_setup, &coordinator, &read_sensors, &toggle_leds,
+                    &mqtt_client_process);  // LAB4
 /*---------------------------------------------------------------------------*/
 /**
  * \brief Data structure declaration for the MQTT client configuration
@@ -257,32 +263,28 @@ static struct mqtt_connection conn;
 static char app_buffer[APP_BUFFER_SIZE];
 /*---------------------------------------------------------------------------*/
 #define QUICKSTART "quickstart"
-
-#define PUB_TOPIC  "cookie/sensor" // Measurements are published here
-#define SUB_TOPIC  "cookie/config" // Configurations (commands) are received here
+/*---------------------------------------------------------------------------*/
+/* LAB4: commands (Exercise 2) */
 #define STATUS_TOPIC "cookie/status" // Confirmations and errors are published here
-
-#define MAX_PERIOD 30 // Max period accepted in the commands (s), as in Lab 3
-#define FRAME_SIZE 16 // Max length of a received frame
+#define MAX_PERIOD 30                // Max period accepted in the commands (s), as in Lab 3
+#define FRAME_SIZE 16                // Max length of a received frame
+#define MSG_SIZE   64                // Max length of each message
 
 process_event_t coordinator_event;
 process_event_t mqtt_reception_event;    // Posted by pub_handler when a frame arrives
 
 static char rx_frame[FRAME_SIZE];        // Copy of the last received frame
 static char status_topic[] = STATUS_TOPIC;
-static char status_buffer[64];           // Must stay valid until MQTT sends it
-
-static bool periodic_measurement = true; // Periodic publication ON by default (Exercise 1)
-static bool single_measurement = false;  // Set by SM / SM0 to publish once immediately
 
 struct command {
-    char action; // Will contain R or G.
+    char action; // Will contain T, H, R or G.
     int period;  // If the user selects a period to perform said action.
 };
 /*---------------------------------------------------------------------------*/
 static struct mqtt_message *msg_ptr = 0;
 static struct etimer publish_periodic_timer;
 static struct ctimer ct;
+static char *buf_ptr;
 static uint16_t seq_nr_value = 0;
 /*---------------------------------------------------------------------------*/
 /* Parent RSSI functionality */
@@ -300,10 +302,36 @@ static const mqtt_client_extension_t *mqtt_client_extensions[] = { NULL };
 static const uint8_t mqtt_client_extension_count = 0;
 #endif
 /*---------------------------------------------------------------------------*/
-PROCESS(sensors_setup, "Sensors setup");
-PROCESS(coordinator, "Coordinator process");
-PROCESS(toggle_leds, "Toggle LEDs process");
+PROCESS(sensors_setup, "Sensors setup");        // LAB4
+PROCESS(coordinator, "Coordinator process");    // LAB4
+PROCESS(read_sensors, "Read sensors process");  // LAB4
+PROCESS(toggle_leds, "Toggle LEDs process");    // LAB4
 PROCESS(mqtt_client_process, "MQTT Client");
+/*---------------------------------------------------------------------------*/
+static int
+ipaddr_sprintf(char *buf, uint8_t buf_len, const uip_ipaddr_t *addr)
+{
+  uint16_t a;
+  uint8_t len = 0;
+  int i, f;
+  for(i = 0, f = 0; i < sizeof(uip_ipaddr_t); i += 2) {
+    a = (addr->u8[i] << 8) + addr->u8[i + 1];
+    if(a == 0 && f >= 0) {
+      if(f++ == 0) {
+        len += snprintf(&buf[len], buf_len - len, "::");
+      }
+    } else {
+      if(f > 0) {
+        f = -1;
+      } else if(i > 0) {
+        len += snprintf(&buf[len], buf_len - len, ":");
+      }
+      len += snprintf(&buf[len], buf_len - len, "%x", a);
+    }
+  }
+
+  return len;
+}
 /*---------------------------------------------------------------------------*/
 static void
 echo_reply_handler(uip_ipaddr_t *source, uint8_t ttl, uint8_t *data,
@@ -320,32 +348,17 @@ publish_led_off(void *d)
   leds_off(MQTT_CLIENT_STATUS_LED);
 }
 /*---------------------------------------------------------------------------*/
-/*-------------------- Client to broker transmissions ------------------------*/
-// Equivalent to send_to_server() of Lab 3: prints the message locally and
-// publishes it on the status topic.
-static void
-send_to_broker(char *msg)
-{
-  printf("%s\n", msg);
-
-  // Only one MQTT message can be in flight. If the previous one is not sent yet,
-  // this one is discarded (the periodic measurements are never lost: the state
-  // machine retries them).
-  if(mqtt_ready(&conn) && conn.out_buffer_sent) {
-    snprintf(status_buffer, sizeof(status_buffer), "%s", msg);
-    mqtt_publish(&conn, NULL, status_topic, (uint8_t *)status_buffer,
-                 strlen(status_buffer), MQTT_QOS_LEVEL_0, MQTT_RETAIN_OFF);
-  }
-  else printf("Broker not ready, message not published\n");
-}
-/*---------------------------------------------------------------------------*/
 static void
 pub_handler(const char *topic, uint16_t topic_len, const uint8_t *chunk,
             uint16_t chunk_len)
 {
-  // Only the messages of the configuration topic are accepted
+  LOG_DBG("Pub Handler: topic='%s' (len=%u), chunk_len=%u\n", topic,
+          topic_len, chunk_len);
+
+  // LAB4: the "leds" test of the class is replaced by the commands of Lab 3.
+  // Only the messages of the configuration topic are accepted.
   if(topic_len != strlen(sub_topic) || strncmp(topic, sub_topic, topic_len) != 0) {
-    printf("Message on unknown topic [%.*s]. Ignored\n", (int)topic_len, topic);
+    printf("Message on unknown topic. Ignored\n");
     return;
   }
 
@@ -365,15 +378,12 @@ mqtt_event(struct mqtt_connection *m, mqtt_event_t event, void *data)
   switch(event) {
   case MQTT_EVENT_CONNECTED: {
     LOG_DBG("Application has a MQTT connection\n");
-    printf("(Timestamp: %d) Connected to the MQTT broker [%s]\n",
-           (int)(clock_time() / CLOCK_SECOND), conf.broker_ip);
     timer_set(&connection_life, CONNECTION_STABLE_TIME);
     state = STATE_CONNECTED;
     break;
   }
   case MQTT_EVENT_DISCONNECTED: {
     LOG_DBG("MQTT Disconnect. Reason %u\n", *((mqtt_event_t *)data));
-    printf("Disconnected from the broker. Reconnecting...\n");
 
     state = STATE_DISCONNECTED;
     process_poll(&mqtt_client_process);
@@ -395,7 +405,6 @@ mqtt_event(struct mqtt_connection *m, mqtt_event_t event, void *data)
   }
   case MQTT_EVENT_SUBACK: {
     LOG_DBG("Application is subscribed to topic successfully\n");
-    printf("Subscribed to [%s]\n", sub_topic);
     break;
   }
   case MQTT_EVENT_UNSUBACK: {
@@ -417,7 +426,7 @@ construct_pub_topic(void)
 {
 //  int len = snprintf(pub_topic, BUFFER_SIZE, "iot-2/evt/%s/fmt/json",
 //                     conf.event_type_id);
-  int len = snprintf(pub_topic, BUFFER_SIZE, PUB_TOPIC);
+  int len = snprintf(pub_topic, BUFFER_SIZE, "cookie/sensor");
 
   /* len < 0: Error. Len >= BUFFER_SIZE: Buffer too small */
   if(len < 0 || len >= BUFFER_SIZE) {
@@ -433,7 +442,7 @@ construct_sub_topic(void)
 {
 //  int len = snprintf(sub_topic, BUFFER_SIZE, "iot-2/cmd/%s/fmt/json",
 //                     conf.cmd_type);
-  int len = snprintf(sub_topic, BUFFER_SIZE, SUB_TOPIC);
+  int len = snprintf(sub_topic, BUFFER_SIZE, "cookie/configs");
 
   /* len < 0: Error. Len >= BUFFER_SIZE: Buffer too small */
   if(len < 0 || len >= BUFFER_SIZE) {
@@ -538,42 +547,102 @@ subscribe(void)
 }
 /*---------------------------------------------------------------------------*/
 static void
-publish(void)
+publish(char *topic, char *msg)  // LAB4: topic and message as parameters
 {
-  // The original JSON message (IBM Watson format) is replaced by the
-  // measurements of the SI7021, with the same text format used in Lab 3.
-  static uint32_t hume = 0;
-  static int32_t temper = 0;
+  /* Publish MQTT topic in IBM quickstart format */
   int len;
-
-  // Nothing to publish if the periodic measurement is stopped (SM0) and no
-  // single measurement has been requested.
-  if(!periodic_measurement && !single_measurement) return;
-  single_measurement = false;
+  int remaining = APP_BUFFER_SIZE;
+  //int i;
 
   seq_nr_value++;
 
-  SI7021_measure(&hume, &temper);
+  buf_ptr = app_buffer;
+/*
+  len = snprintf(buf_ptr, remaining,
+                 "{"
+                 "\"d\":{"
+                 "\"Platform\":\""CONTIKI_TARGET_STRING"\","
+#ifdef CONTIKI_BOARD_STRING
+                 "\"Board\":\""CONTIKI_BOARD_STRING"\","
+#endif
+                 "\"Seq #\":%d,"
+                 "\"Uptime (sec)\":%lu",
+                 seq_nr_value, clock_seconds());
 
-  // %03d so that 25.045 is not shown as 25.45
-  // The node ID (last bytes of the MAC) identifies the origin if several Cookies publish.
-  len = snprintf(app_buffer, APP_BUFFER_SIZE,
-                 "[Node %02x%02x] #%u T: %d.%03d C, H: %d.%03d %%, Period: %d s",
-                 linkaddr_node_addr.u8[6], linkaddr_node_addr.u8[7], seq_nr_value,
-                 (int)(temper / 1000), (int)(temper % 1000),
-                 (int)(hume / 1000), (int)(hume % 1000),
-                 periodic_measurement ? (int)(conf.pub_interval / CLOCK_SECOND) : 0);
-
-  if(len < 0 || len >= APP_BUFFER_SIZE) {
-    printf("Buffer too short. Have %d, need %d + \\0\n", APP_BUFFER_SIZE, len);
+  if(len < 0 || len >= remaining) {
+    LOG_ERR("Buffer too short. Have %d, need %d + \\0\n", remaining,
+            len);
     return;
   }
+*/
+//  len = snprintf(buf_ptr,APP_BUFFER_SIZE, "MQTT Test");
+  // LAB4: the message is copied into app_buffer (it must stay valid until MQTT sends it)
+  len = snprintf(buf_ptr, remaining, "#%u %s", seq_nr_value, msg);
+  remaining -= len;
+  buf_ptr += len;
 
-  mqtt_publish(&conn, NULL, pub_topic, (uint8_t *)app_buffer,
+  // LAB4: the route and RSSI of the example are only added to the measurements
+  if(topic == pub_topic) {
+
+  /* Put our Default route's string representation in a buffer */
+  char def_rt_str[64];
+  memset(def_rt_str, 0, sizeof(def_rt_str));
+  ipaddr_sprintf(def_rt_str, sizeof(def_rt_str), uip_ds6_defrt_choose());
+
+  len = snprintf(buf_ptr, remaining,
+                 ",\"Def Route\":\"%s\",\"RSSI (dBm)\":%d",
+                 def_rt_str, def_rt_rssi);
+
+  if(len < 0 || len >= remaining) {
+    LOG_ERR("Buffer too short. Have %d, need %d + \\0\n", remaining,
+            len);
+    return;
+  }
+  }  // LAB4: end of if(topic == pub_topic)
+  /*
+  remaining -= len;
+  buf_ptr += len;
+
+  for(i = 0; i < mqtt_client_extension_count; i++) {
+    len = snprintf(buf_ptr, remaining, ",%s",
+                   mqtt_client_extensions[i]->value());
+
+    if(len < 0 || len >= remaining) {
+      LOG_ERR("Buffer too short. Have %d, need %d + \\0\n", remaining,
+              len);
+      return;
+    }
+    remaining -= len;
+    buf_ptr += len;
+  }
+
+  len = snprintf(buf_ptr, remaining, "}}");
+
+  if(len < 0 || len >= remaining) {
+    LOG_ERR("Buffer too short. Have %d, need %d + \\0\n", remaining,
+            len);
+    return;
+  }
+*/
+  mqtt_publish(&conn, NULL, topic, (uint8_t *)app_buffer,      // LAB4: topic of the message
                strlen(app_buffer), MQTT_QOS_LEVEL_0, MQTT_RETAIN_OFF);
 
-  printf("\n(Timestamp: %d) Published on [%s]: %s\n",
-         (int)(clock_time() / CLOCK_SECOND), pub_topic, app_buffer);
+  LOG_DBG("Publish!\n");
+  printf("Published on [%s]: %s\n", topic, app_buffer);  // LAB4
+}
+/*---------------------------------------------------------------------------*/
+/* LAB4: equivalent to send_to_server() of Lab 3. Prints the message and publishes it */
+static void
+send_to_broker(char *topic, char *msg)
+{
+  printf("%s\n", msg);
+
+  // Only one MQTT message can be in flight. If the previous one has not been
+  // sent yet (or the client is not connected), this one is discarded.
+  if(state == STATE_PUBLISHING && mqtt_ready(&conn) && conn.out_buffer_sent) {
+    publish(topic, msg);
+  }
+  else printf("Broker busy, message not published\n");
 }
 /*---------------------------------------------------------------------------*/
 static void
@@ -581,7 +650,7 @@ connect_to_broker(void)
 {
   /* Connect to MQTT server */
   mqtt_connect(&conn, conf.broker_ip, conf.broker_port,
-               (conf.pub_interval * 3) / CLOCK_SECOND);
+               conf.pub_interval * 3);
 
   state = STATE_CONNECTING;
 }
@@ -669,12 +738,15 @@ state_machine(void)
       if(state == STATE_CONNECTED) {
         subscribe();
         state = STATE_PUBLISHING;
-      } else {
-        leds_on(MQTT_CLIENT_STATUS_LED);
-        ctimer_set(&ct, PUBLISH_LED_ON_DURATION, publish_led_off, NULL);
-        LOG_DBG("Publishing\n");
-        publish();
       }
+      // LAB4: periodic publication disabled. The node is silent by default and the
+      // processes publish directly through send_to_broker().
+//      } else {
+//        leds_on(MQTT_CLIENT_STATUS_LED);
+//        ctimer_set(&ct, PUBLISH_LED_ON_DURATION, publish_led_off, NULL);
+//        LOG_DBG("Publishing\n");
+//        publish();
+//      }
       etimer_set(&publish_periodic_timer, conf.pub_interval);
       /* Return here so we don't end up rescheduling the timer */
       return;
@@ -704,7 +776,7 @@ state_machine(void)
       interval = connect_attempt < 3 ? RECONNECT_INTERVAL << connect_attempt :
         RECONNECT_INTERVAL << 3;
 
-      LOG_DBG("Disconnected. Attempt %u in %lu ticks\n", connect_attempt, interval);
+      LOG_DBG("Disconnected. Attempt %u in %llu ticks\n", connect_attempt, interval);
 
       etimer_set(&publish_periodic_timer, interval);
 
@@ -749,6 +821,7 @@ init_extensions(void)
   }
 }
 /*---------------------------------------------------------------------------*/
+/* LAB4: same initialisation of the T/H sensor as in Lab 3 */
 PROCESS_THREAD(sensors_setup, ev, data)
 {
   PROCESS_BEGIN();
@@ -763,10 +836,11 @@ PROCESS_THREAD(sensors_setup, ev, data)
   PROCESS_END();
 }
 /*---------------------------------------------------------------------------*/
+/* LAB4: same coordinator as in Lab 3, fed by the MQTT subscription */
 PROCESS_THREAD(coordinator, ev, data) {
 
     static struct command data_to_next_process;
-    static char msg[60];
+    static char msg[MSG_SIZE];
     long user_period;
     char *end;
     char *incoming_data;
@@ -778,68 +852,112 @@ PROCESS_THREAD(coordinator, ev, data) {
 
     while(1) {
 
-        // Same coordinator as in Labs 2 and 3, but now waiting for the frames
-        // received through the MQTT subscription.
         PROCESS_WAIT_EVENT_UNTIL(ev == mqtt_reception_event);
 
         incoming_data = (char *)data;
 
-        printf("\n(Timestamp: %d) Message received on [%s]: [%s]\n",
-               (int)(clock_time() / CLOCK_SECOND), SUB_TOPIC, incoming_data);
+        printf("\n(Timestamp: %d) Command received: [%s]\n",
+               (int)(clock_time() / CLOCK_SECOND), incoming_data);
 
         // First, I check if the message is valid: It must have 2 characters and an optional number:
         if(strlen(incoming_data) < 2) {
-            sprintf(msg, "[%s] too short. Expected format: SM|LR|LG [+optional time]", incoming_data);
-            send_to_broker(msg);
+            snprintf(msg, sizeof(msg), "[%s] too short. Format: ST|SH|LR|LG [+time]", incoming_data);
+            send_to_broker(status_topic, msg);
             continue;
         }
 
-        // If the length is right, now I check if the content is valid (SM, LR or LG)
+        // If the length is right, now I check if the content is valid (ST, SH, LR or LG)
         if(!((incoming_data[0] == 'L' && (incoming_data[1] == 'R' || incoming_data[1] == 'G')) ||
-             (incoming_data[0] == 'S' && incoming_data[1] == 'M'))) {
-            sprintf(msg, "[%s] unknown. Valid messages are: SM|LR|LG [+optional time]", incoming_data);
-            send_to_broker(msg);
+             (incoming_data[0] == 'S' && (incoming_data[1] == 'T' || incoming_data[1] == 'H')))) {
+            snprintf(msg, sizeof(msg), "[%s] unknown. Valid: ST|SH|LR|LG [+time]", incoming_data);
+            send_to_broker(status_topic, msg);
             continue;
         }
 
         // The length and content are valid so far. Now I check if the received time is valid:
         user_period = strtol(&incoming_data[2], &end, 10);
         if((*end != '\0') || ((int)user_period < 0) || ((int)user_period > MAX_PERIOD)) {
-            sprintf(msg, "[%s] invalid period. Expected a number from 0 to %d", incoming_data, MAX_PERIOD);
-            send_to_broker(msg);
+            snprintf(msg, sizeof(msg), "[%s] invalid period. Valid: 0 to %d s", incoming_data, MAX_PERIOD);
+            send_to_broker(status_topic, msg);
             continue;
         }
 
-        // If the code reaches here, the message is totally valid.
-        if(incoming_data[0] == 'S') {
-            // CONFIGURATION of the measurements: done here, on the MQTT client configuration.
-            if(user_period > 0) {
-                periodic_measurement = true;
-                conf.pub_interval = (clock_time_t)user_period * CLOCK_SECOND; // New time interval
+        // If the code reaches here, the message is totally valid. I unpack it and
+        // send it to the right process, as in Lab 3.
+        data_to_next_process.action = incoming_data[1];
+        data_to_next_process.period = (int)user_period;
+
+        if(incoming_data[0] == 'S') process_post(&read_sensors, coordinator_event, &data_to_next_process);
+        else process_post(&toggle_leds, coordinator_event, &data_to_next_process);
+    }
+    PROCESS_END();
+}
+/*---------------------------------------------------------------------------*/
+/* LAB4: same sensors process as in Lab 3. The measurements go to "cookie/sensor" */
+PROCESS_THREAD(read_sensors, ev, data) {
+
+    struct command *incoming_data;
+    static struct etimer temp_timer, hum_timer;
+    static uint32_t hume = 0;
+    static int32_t temper = 0;
+    static char msg[MSG_SIZE];
+
+    PROCESS_BEGIN();
+
+    while(1) {
+        PROCESS_WAIT_EVENT_UNTIL(ev == coordinator_event || ev == PROCESS_EVENT_TIMER);
+
+        if(ev == coordinator_event) {
+            // New data received from coordinator. I check the target sensor and its periodicity
+            incoming_data = (struct command *)data;
+
+            if(incoming_data->action == 'T') {
+                if(incoming_data->period > 0) etimer_set(&temp_timer, (clock_time_t)incoming_data->period * CLOCK_SECOND);
+                else etimer_stop(&temp_timer); // If the received period is 0 or not specified.
+
+                SI7021_measure(&hume, &temper);
+                snprintf(msg, sizeof(msg), "Temperature: %d.%03d C (Period: %d s)",
+                         (int)(temper / 1000), (int)(temper % 1000), incoming_data->period);
+                send_to_broker(pub_topic, msg);
             }
-            else periodic_measurement = false; // SM or SM0: single measurement, periodic one stopped
 
-            single_measurement = true;
+            else if(incoming_data->action == 'H') {
+                if(incoming_data->period > 0) etimer_set(&hum_timer, (clock_time_t)incoming_data->period * CLOCK_SECOND);
+                else etimer_stop(&hum_timer);
 
-            // The MQTT process is woken up: its state machine publishes a measurement now
-            // (confirmation of the new configuration) and re-arms its timer with the new interval.
-            process_poll(&mqtt_client_process);
+                SI7021_measure(&hume, &temper);
+                snprintf(msg, sizeof(msg), "Humidity: %d.%03d %% (Period: %d s)",
+                         (int)(hume / 1000), (int)(hume % 1000), incoming_data->period);
+                send_to_broker(pub_topic, msg);
+            }
         }
-        else {
-            // LEDs: unpacked and sent to the right process, as in Lab 3.
-            data_to_next_process.action = incoming_data[1];
-            data_to_next_process.period = (int)user_period;
-            process_post(&toggle_leds, coordinator_event, &data_to_next_process);
+
+        else if(ev == PROCESS_EVENT_TIMER) {
+            if(data == &temp_timer) {
+                etimer_reset(&temp_timer);
+                SI7021_measure(&hume, &temper);
+                snprintf(msg, sizeof(msg), "Temperature: %d.%03d C",
+                         (int)(temper / 1000), (int)(temper % 1000));
+                send_to_broker(pub_topic, msg);
+            }
+            else if(data == &hum_timer) {
+                etimer_reset(&hum_timer);
+                SI7021_measure(&hume, &temper);
+                snprintf(msg, sizeof(msg), "Humidity: %d.%03d %%",
+                         (int)(hume / 1000), (int)(hume % 1000));
+                send_to_broker(pub_topic, msg);
+            }
         }
     }
     PROCESS_END();
 }
 /*---------------------------------------------------------------------------*/
+/* LAB4: same LED process as in Lab 3 */
 PROCESS_THREAD(toggle_leds, ev, data) {
 
     struct command *incoming_data;
     static struct etimer red_timer, green_timer;
-    static char msg[50];
+    static char msg[MSG_SIZE];
 
     PROCESS_BEGIN();
 
@@ -855,8 +973,8 @@ PROCESS_THREAD(toggle_leds, ev, data) {
                 if(incoming_data->period > 0) etimer_set(&red_timer, (clock_time_t)incoming_data->period * CLOCK_SECOND);
                 else etimer_stop(&red_timer); // If the received period is 0 or not specified.
 
-                sprintf(msg, "Red LED toggled. Period: %d s", incoming_data->period);
-                send_to_broker(msg);
+                snprintf(msg, sizeof(msg), "Red LED toggled (Period: %d s)", incoming_data->period);
+                send_to_broker(status_topic, msg);
             }
 
             else if(incoming_data->action == 'G') {
@@ -864,23 +982,21 @@ PROCESS_THREAD(toggle_leds, ev, data) {
                 if(incoming_data->period > 0) etimer_set(&green_timer, (clock_time_t)incoming_data->period * CLOCK_SECOND);
                 else etimer_stop(&green_timer);
 
-                sprintf(msg, "Green LED toggled. Period: %d s", incoming_data->period);
-                send_to_broker(msg);
+                snprintf(msg, sizeof(msg), "Green LED toggled (Period: %d s)", incoming_data->period);
+                send_to_broker(status_topic, msg);
             }
         }
 
-        // Periodic toggles are only shown locally (not published), so that they
-        // do not compete with the measurements for the MQTT connection.
+        // Periodic toggles are only shown locally (not published), to keep the
+        // traffic low: only the measurements are published periodically.
         else if(ev == PROCESS_EVENT_TIMER) {
             if(data == &red_timer) {
                 leds_toggle(LEDS_RED);
                 etimer_reset(&red_timer);
-                printf("(Timestamp: %d) Red LED toggled\n", (int)(clock_time() / CLOCK_SECOND));
             }
             else if(data == &green_timer) {
                 leds_toggle(LEDS_GREEN);
                 etimer_reset(&green_timer);
-                printf("(Timestamp: %d) Green LED toggled\n", (int)(clock_time() / CLOCK_SECOND));
             }
         }
     }
@@ -892,9 +1008,7 @@ PROCESS_THREAD(mqtt_client_process, ev, data)
 
   PROCESS_BEGIN();
 
-  printf("Hello, welcome to LAB 4 (Exercise 2 - MQTT Client)\n");
-  printf("Publishing on [%s] every %d s. Commands on [%s]: SM | LR | LG [+ optional period in s]\n",
-         PUB_TOPIC, PUBLISH_PERIOD, SUB_TOPIC);
+  printf("MQTT Client Process\n");
 
   if(init_config() != 1) {
     PROCESS_EXIT();
@@ -914,9 +1028,18 @@ PROCESS_THREAD(mqtt_client_process, ev, data)
 
     PROCESS_YIELD();
 
-    // (The button of the original example has been removed)
+//    if(ev == button_hal_release_event &&
+//       ((button_hal_button_t *)data)->unique_id == BUTTON_HAL_ID_BUTTON_ZERO) {
+//      if(state == STATE_ERROR) {
+//        connect_attempt = 1;
+//        state = STATE_REGISTERED;
+//      }
+//    }
+
     if((ev == PROCESS_EVENT_TIMER && data == &publish_periodic_timer) ||
-       ev == PROCESS_EVENT_POLL) {
+       (ev == PROCESS_EVENT_POLL)) {		//||
+//       (ev == button_hal_release_event &&
+//        ((button_hal_button_t *)data)->unique_id == BUTTON_HAL_ID_BUTTON_ZERO)) {
       state_machine();
     }
 
@@ -929,3 +1052,4 @@ PROCESS_THREAD(mqtt_client_process, ev, data)
   PROCESS_END();
 }
 /*---------------------------------------------------------------------------*/
+

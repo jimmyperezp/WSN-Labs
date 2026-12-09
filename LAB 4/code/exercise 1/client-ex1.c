@@ -30,15 +30,15 @@
  */
 /*
  *      LAB4 - Exercise 1: MQTT CLIENT (Cookie sensor node)
- *      Created on : Dec 2, 2026
+ *      Created on : Dec 7, 2026
  *      Author : Jaime Pérez
  *
- *      Based on the Contiki-NG "mqtt-client" example (original license above).
- *      The client periodically measures temperature and humidity (SI7021) and
- *      publishes both values on the topic "cookie/sensor". The data reaches the
- *      MQTT broker (Mosquitto, in the PC) through the RPL Border Router.
+ *      Starting point: the mqtt-client example of the lab virtual machine.
+ *      Changes (marked with "LAB4"):
+ *        - sensors_setup process (same as Lab 3) to initialise the SI7021.
+ *        - publish(): the "MQTT Test" text is replaced by the temperature and
+ *          humidity measurements, published on "cookie/sensor".
  */
-
 /*---------------------------------------------------------------------------*/
 #include "contiki.h"
 #include "net/routing/routing.h"
@@ -49,15 +49,16 @@
 #include "sys/etimer.h"
 #include "sys/ctimer.h"
 #include "lib/sensors.h"
+//#include "dev/button-hal.h"
 #include "dev/leds.h"
 #include "os/sys/log.h"
 #include "mqtt-client.h"
 
-#include <stdio.h> /* For printf() */
 #include <string.h>
 #include <strings.h>
 
-/* Cookie sensors (same includes as in Lab 3) */
+/* LAB4: Cookie sensors (same includes as in Lab 3) */
+#include <stdio.h>
 #include "efr32mg12p432f1024gl125.h"
 #include "em_cmu.h"
 #include "em_emu.h"
@@ -68,11 +69,7 @@
 #include "icm20648.h"
 /*---------------------------------------------------------------------------*/
 #define LOG_MODULE "mqtt-client"
-#ifdef MQTT_CLIENT_CONF_LOG_LEVEL
-#define LOG_LEVEL MQTT_CLIENT_CONF_LOG_LEVEL
-#else
-#define LOG_LEVEL LOG_LEVEL_NONE
-#endif
+#define LOG_LEVEL LOG_LEVEL_DBG
 /*---------------------------------------------------------------------------*/
 /* Controls whether the example will work in IBM Watson IoT platform mode */
 #ifdef MQTT_CLIENT_CONF_WITH_IBM_WATSON
@@ -85,7 +82,7 @@
 #ifdef MQTT_CLIENT_CONF_BROKER_IP_ADDR
 #define MQTT_CLIENT_BROKER_IP_ADDR MQTT_CLIENT_CONF_BROKER_IP_ADDR
 #else
-#define MQTT_CLIENT_BROKER_IP_ADDR "fd00::1"
+#define MQTT_CLIENT_BROKER_IP_ADDR 	"fd00::1"	// ESTO NO VALE PA NA, se configura en project-conf.h
 #endif
 /*---------------------------------------------------------------------------*/
 /*
@@ -195,8 +192,7 @@ static uint8_t state;
 #define DEFAULT_EVENT_TYPE_ID       "status"
 #define DEFAULT_SUBSCRIBE_CMD_TYPE  "+"
 #define DEFAULT_BROKER_PORT         1883
-#define PUBLISH_PERIOD              5 // Seconds between measurements (as in Lab 3)
-#define DEFAULT_PUBLISH_INTERVAL    (PUBLISH_PERIOD * CLOCK_SECOND)
+#define DEFAULT_PUBLISH_INTERVAL    (10 * CLOCK_SECOND)		// ERAN 30
 #define DEFAULT_KEEP_ALIVE_TIMER    60
 #define DEFAULT_RSSI_MEAS_INTERVAL  (CLOCK_SECOND * 30)
 /*---------------------------------------------------------------------------*/
@@ -205,9 +201,9 @@ static uint8_t state;
 /* Payload length of ICMPv6 echo requests used to measure RSSI with def rt */
 #define ECHO_REQ_PAYLOAD_LEN   20
 /*---------------------------------------------------------------------------*/
-PROCESS_NAME(sensors_setup);
+PROCESS_NAME(sensors_setup);  // LAB4
 PROCESS_NAME(mqtt_client_process);
-AUTOSTART_PROCESSES(&sensors_setup, &mqtt_client_process);
+AUTOSTART_PROCESSES(&sensors_setup, &mqtt_client_process);  // LAB4: sensors_setup added
 /*---------------------------------------------------------------------------*/
 /**
  * \brief Data structure declaration for the MQTT client configuration
@@ -249,13 +245,11 @@ static struct mqtt_connection conn;
 static char app_buffer[APP_BUFFER_SIZE];
 /*---------------------------------------------------------------------------*/
 #define QUICKSTART "quickstart"
-
-#define PUB_TOPIC  "cookie/sensor" // Measurements are published here
-#define SUB_TOPIC  "cookie/config" // Configurations are received here (Exercise 2)
 /*---------------------------------------------------------------------------*/
 static struct mqtt_message *msg_ptr = 0;
 static struct etimer publish_periodic_timer;
 static struct ctimer ct;
+static char *buf_ptr;
 static uint16_t seq_nr_value = 0;
 /*---------------------------------------------------------------------------*/
 /* Parent RSSI functionality */
@@ -273,8 +267,33 @@ static const mqtt_client_extension_t *mqtt_client_extensions[] = { NULL };
 static const uint8_t mqtt_client_extension_count = 0;
 #endif
 /*---------------------------------------------------------------------------*/
-PROCESS(sensors_setup, "Sensors setup");
+PROCESS(sensors_setup, "Sensors setup");  // LAB4
 PROCESS(mqtt_client_process, "MQTT Client");
+/*---------------------------------------------------------------------------*/
+static int
+ipaddr_sprintf(char *buf, uint8_t buf_len, const uip_ipaddr_t *addr)
+{
+  uint16_t a;
+  uint8_t len = 0;
+  int i, f;
+  for(i = 0, f = 0; i < sizeof(uip_ipaddr_t); i += 2) {
+    a = (addr->u8[i] << 8) + addr->u8[i + 1];
+    if(a == 0 && f >= 0) {
+      if(f++ == 0) {
+        len += snprintf(&buf[len], buf_len - len, "::");
+      }
+    } else {
+      if(f > 0) {
+        f = -1;
+      } else if(i > 0) {
+        len += snprintf(&buf[len], buf_len - len, ":");
+      }
+      len += snprintf(&buf[len], buf_len - len, "%x", a);
+    }
+  }
+
+  return len;
+}
 /*---------------------------------------------------------------------------*/
 static void
 echo_reply_handler(uip_ipaddr_t *source, uint8_t ttl, uint8_t *data,
@@ -295,10 +314,29 @@ static void
 pub_handler(const char *topic, uint16_t topic_len, const uint8_t *chunk,
             uint16_t chunk_len)
 {
-  // Not used in this exercise (no configuration yet), but kept for debugging.
-  // The payload is NOT '\0' terminated, so only chunk_len characters are printed.
-  printf("\nMessage received on [%.*s]: %.*s\n", (int)topic_len, topic,
-         (int)chunk_len, (char *)chunk);
+  LOG_DBG("Pub Handler: topic='%s' (len=%u), chunk_len=%u\n", topic,
+          topic_len, chunk_len);
+  // LAB4: the payload is NOT '\0' terminated, so only chunk_len characters are printed
+  printf("Message: %.*s\n", (int)chunk_len, (char *)chunk);		//Added
+  /* NOTA: quitamos lo de aqui abajo porque rechaza los mensajes distintos a los esperados  */
+
+//  /* If we don't like the length, ignore */
+//  if(topic_len != 23 || chunk_len != 1) {
+//    LOG_ERR("Incorrect topic or chunk len. Ignored\n");
+//    return;
+//  }
+//  /* If the format != json, ignore */
+//  if(strncmp(&topic[topic_len - 4], "json", 4) != 0) {
+//    LOG_ERR("Incorrect format\n");
+//  }
+  if(strncmp(&topic[10], "leds", 4) == 0) {
+    if(chunk[0] == '1') {
+      leds_on(LEDS_RED);
+    } else if(chunk[0] == '0') {
+      leds_off(LEDS_RED);
+    }
+    return;
+  }
 }
 /*---------------------------------------------------------------------------*/
 static void
@@ -307,15 +345,12 @@ mqtt_event(struct mqtt_connection *m, mqtt_event_t event, void *data)
   switch(event) {
   case MQTT_EVENT_CONNECTED: {
     LOG_DBG("Application has a MQTT connection\n");
-    printf("(Timestamp: %d) Connected to the MQTT broker [%s]\n",
-           (int)(clock_time() / CLOCK_SECOND), conf.broker_ip);
     timer_set(&connection_life, CONNECTION_STABLE_TIME);
     state = STATE_CONNECTED;
     break;
   }
   case MQTT_EVENT_DISCONNECTED: {
     LOG_DBG("MQTT Disconnect. Reason %u\n", *((mqtt_event_t *)data));
-    printf("Disconnected from the broker. Reconnecting...\n");
 
     state = STATE_DISCONNECTED;
     process_poll(&mqtt_client_process);
@@ -337,7 +372,6 @@ mqtt_event(struct mqtt_connection *m, mqtt_event_t event, void *data)
   }
   case MQTT_EVENT_SUBACK: {
     LOG_DBG("Application is subscribed to topic successfully\n");
-    printf("Subscribed to [%s]\n", sub_topic);
     break;
   }
   case MQTT_EVENT_UNSUBACK: {
@@ -359,7 +393,7 @@ construct_pub_topic(void)
 {
 //  int len = snprintf(pub_topic, BUFFER_SIZE, "iot-2/evt/%s/fmt/json",
 //                     conf.event_type_id);
-  int len = snprintf(pub_topic, BUFFER_SIZE, PUB_TOPIC);
+  int len = snprintf(pub_topic, BUFFER_SIZE, "cookie/sensor");
 
   /* len < 0: Error. Len >= BUFFER_SIZE: Buffer too small */
   if(len < 0 || len >= BUFFER_SIZE) {
@@ -375,7 +409,7 @@ construct_sub_topic(void)
 {
 //  int len = snprintf(sub_topic, BUFFER_SIZE, "iot-2/cmd/%s/fmt/json",
 //                     conf.cmd_type);
-  int len = snprintf(sub_topic, BUFFER_SIZE, SUB_TOPIC);
+  int len = snprintf(sub_topic, BUFFER_SIZE, "cookie/configs");
 
   /* len < 0: Error. Len >= BUFFER_SIZE: Buffer too small */
   if(len < 0 || len >= BUFFER_SIZE) {
@@ -482,34 +516,88 @@ subscribe(void)
 static void
 publish(void)
 {
-  // The original JSON message (IBM Watson format) is replaced by the
-  // measurements of the SI7021, with the same text format used in Lab 3.
-  static uint32_t hume = 0;
-  static int32_t temper = 0;
+  /* Publish MQTT topic in IBM quickstart format */
   int len;
+  int remaining = APP_BUFFER_SIZE;
+  //int i;
+  static uint32_t hume = 0;   // LAB4: SI7021 measurements (as in Lab 3)
+  static int32_t temper = 0;  // LAB4
 
   seq_nr_value++;
 
-  SI7021_measure(&hume, &temper);
+  buf_ptr = app_buffer;
+/*
+  len = snprintf(buf_ptr, remaining,
+                 "{"
+                 "\"d\":{"
+                 "\"Platform\":\""CONTIKI_TARGET_STRING"\","
+#ifdef CONTIKI_BOARD_STRING
+                 "\"Board\":\""CONTIKI_BOARD_STRING"\","
+#endif
+                 "\"Seq #\":%d,"
+                 "\"Uptime (sec)\":%lu",
+                 seq_nr_value, clock_seconds());
 
-  // %03d so that 25.045 is not shown as 25.45
-  // The node ID (last bytes of the MAC) identifies the origin if several Cookies publish.
-  len = snprintf(app_buffer, APP_BUFFER_SIZE,
-                 "[Node %02x%02x] #%u T: %d.%03d C, H: %d.%03d %%",
-                 linkaddr_node_addr.u8[6], linkaddr_node_addr.u8[7], seq_nr_value,
-                 (int)(temper / 1000), (int)(temper % 1000),
-                 (int)(hume / 1000), (int)(hume % 1000));
-
-  if(len < 0 || len >= APP_BUFFER_SIZE) {
-    printf("Buffer too short. Have %d, need %d + \\0\n", APP_BUFFER_SIZE, len);
+  if(len < 0 || len >= remaining) {
+    LOG_ERR("Buffer too short. Have %d, need %d + \\0\n", remaining,
+            len);
     return;
   }
+*/
+//  len = snprintf(buf_ptr,APP_BUFFER_SIZE, "MQTT Test");
+  // LAB4: measure and write T and H (%03d so that 25.045 is not shown as 25.45)
+  SI7021_measure(&hume, &temper);
+  len = snprintf(buf_ptr, remaining, "#%u T: %d.%03d C, H: %d.%03d %%",
+                 seq_nr_value,
+                 (int)(temper / 1000), (int)(temper % 1000),
+                 (int)(hume / 1000), (int)(hume % 1000));
+  remaining -= len;
+  buf_ptr += len;
 
+  /* Put our Default route's string representation in a buffer */
+  char def_rt_str[64];
+  memset(def_rt_str, 0, sizeof(def_rt_str));
+  ipaddr_sprintf(def_rt_str, sizeof(def_rt_str), uip_ds6_defrt_choose());
+
+  len = snprintf(buf_ptr, remaining,
+                 ",\"Def Route\":\"%s\",\"RSSI (dBm)\":%d",
+                 def_rt_str, def_rt_rssi);
+
+  if(len < 0 || len >= remaining) {
+    LOG_ERR("Buffer too short. Have %d, need %d + \\0\n", remaining,
+            len);
+    return;
+  }
+  /*
+  remaining -= len;
+  buf_ptr += len;
+
+  for(i = 0; i < mqtt_client_extension_count; i++) {
+    len = snprintf(buf_ptr, remaining, ",%s",
+                   mqtt_client_extensions[i]->value());
+
+    if(len < 0 || len >= remaining) {
+      LOG_ERR("Buffer too short. Have %d, need %d + \\0\n", remaining,
+              len);
+      return;
+    }
+    remaining -= len;
+    buf_ptr += len;
+  }
+
+  len = snprintf(buf_ptr, remaining, "}}");
+
+  if(len < 0 || len >= remaining) {
+    LOG_ERR("Buffer too short. Have %d, need %d + \\0\n", remaining,
+            len);
+    return;
+  }
+*/
   mqtt_publish(&conn, NULL, pub_topic, (uint8_t *)app_buffer,
                strlen(app_buffer), MQTT_QOS_LEVEL_0, MQTT_RETAIN_OFF);
 
-  printf("\n(Timestamp: %d) Published on [%s]: %s\n",
-         (int)(clock_time() / CLOCK_SECOND), pub_topic, app_buffer);
+  LOG_DBG("Publish!\n");
+  printf("Published on [%s]: %s\n", pub_topic, app_buffer);  // LAB4
 }
 /*---------------------------------------------------------------------------*/
 static void
@@ -517,7 +605,7 @@ connect_to_broker(void)
 {
   /* Connect to MQTT server */
   mqtt_connect(&conn, conf.broker_ip, conf.broker_port,
-               (conf.pub_interval * 3) / CLOCK_SECOND);
+               conf.pub_interval * 3);
 
   state = STATE_CONNECTING;
 }
@@ -640,7 +728,7 @@ state_machine(void)
       interval = connect_attempt < 3 ? RECONNECT_INTERVAL << connect_attempt :
         RECONNECT_INTERVAL << 3;
 
-      LOG_DBG("Disconnected. Attempt %u in %lu ticks\n", connect_attempt, interval);
+      LOG_DBG("Disconnected. Attempt %u in %llu ticks\n", connect_attempt, interval);
 
       etimer_set(&publish_periodic_timer, interval);
 
@@ -685,6 +773,7 @@ init_extensions(void)
   }
 }
 /*---------------------------------------------------------------------------*/
+/* LAB4: same initialisation of the T/H sensor as in Lab 3 */
 PROCESS_THREAD(sensors_setup, ev, data)
 {
   PROCESS_BEGIN();
@@ -704,8 +793,7 @@ PROCESS_THREAD(mqtt_client_process, ev, data)
 
   PROCESS_BEGIN();
 
-  printf("Hello, welcome to LAB 4 (Exercise 1 - MQTT Client)\n");
-  printf("Publishing on [%s] every %d s\n", PUB_TOPIC, PUBLISH_PERIOD);
+  printf("MQTT Client Process\n");
 
   if(init_config() != 1) {
     PROCESS_EXIT();
@@ -725,9 +813,18 @@ PROCESS_THREAD(mqtt_client_process, ev, data)
 
     PROCESS_YIELD();
 
-    // (The button of the original example has been removed)
+//    if(ev == button_hal_release_event &&
+//       ((button_hal_button_t *)data)->unique_id == BUTTON_HAL_ID_BUTTON_ZERO) {
+//      if(state == STATE_ERROR) {
+//        connect_attempt = 1;
+//        state = STATE_REGISTERED;
+//      }
+//    }
+
     if((ev == PROCESS_EVENT_TIMER && data == &publish_periodic_timer) ||
-       ev == PROCESS_EVENT_POLL) {
+       (ev == PROCESS_EVENT_POLL)) {		//||
+//       (ev == button_hal_release_event &&
+//        ((button_hal_button_t *)data)->unique_id == BUTTON_HAL_ID_BUTTON_ZERO)) {
       state_machine();
     }
 
