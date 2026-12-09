@@ -201,7 +201,7 @@ static uint8_t state;
 /* Payload length of ICMPv6 echo requests used to measure RSSI with def rt */
 #define ECHO_REQ_PAYLOAD_LEN   20
 /*---------------------------------------------------------------------------*/
-PROCESS_NAME(sensors_setup);  // LAB4.
+PROCESS_NAME(sensors_setup);  // LAB4
 PROCESS_NAME(mqtt_client_process);
 AUTOSTART_PROCESSES(&sensors_setup, &mqtt_client_process);  // LAB4: sensors_setup added
 /*---------------------------------------------------------------------------*/
